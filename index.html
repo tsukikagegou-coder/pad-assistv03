@@ -6,7 +6,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <title>パズドラ アシスト検討応援ツール</title>
   <meta name="description" content="パズドラの最適なアシストモンスターの組み合わせを提案するツール。覚醒スキル条件やスキブ数を指定して、最適なアシストを自動計算。">
-  <link rel="stylesheet" href="style.css">
+  <link rel="stylesheet" href="style.css?v=20261225">
   <link rel="icon" href="favicon.ico" type="image/x-icon">
   <link rel="apple-touch-icon" href="apple-touch-icon.png?v=1">
   <meta name="apple-mobile-web-app-capable" content="yes">
@@ -239,6 +239,35 @@
           </div>
           <p class="hint-text">※ スキル使用可のスロットのヘイスト合計で判定します。「遅延をスキブに加算する」がONの場合は最大遅延ターンも加算します。</p>
           <p class="hint-text" id="haste-cond-warning" style="display:none; color:var(--accent-red);">※ ヘイスト必要数が必要スキブ合計を超えています。</p>
+        </div>
+      </div>
+      <div class="section-card">
+        <div class="section-title"><span class="emoji">❤️</span> チームHP代用設定</div>
+        <p class="section-desc">ステータス倍率の高いベース（共鳴・自力・全パラ・ソウル等）に付けた「HP強化」を、チームHP強化の代わりとして計上します。※STEP3の覚醒スキルで「チームHP強化」を指定している場合のみ有効です。</p>
+        <div class="toggle-row">
+          <span class="toggle-label">チームHPをHP強化で代用することを認める</span>
+          <label class="toggle-switch">
+            <input type="checkbox" id="team-hp-sub-enabled">
+            <span class="toggle-slider"></span>
+          </label>
+        </div>
+        <div id="team-hp-sub-section" style="display:none; margin-top:10px;">
+          <div class="num-input-group">
+            <label>現在のチーム合計HPレート：</label>
+            <input type="number" class="num-input num-input-wide" id="team-hp-rate" min="1" step="10000" value="300000">
+          </div>
+          <div class="num-input-group">
+            <label>「HP強化」覚醒の効果：</label>
+            <input type="number" class="num-input num-input-wide" id="hp-up-value" min="1" step="100" value="3000">
+          </div>
+          <div class="num-input-group">
+            <label>計上下限：</label>
+            <input type="number" class="num-input" id="hp-sub-min-ratio" min="0" step="0.1" value="0.3">
+            <span style="font-size:0.82rem;color:var(--text-muted)">個分以上</span>
+          </div>
+          <p class="hint-text" id="team-hp-sub-info"></p>
+          <div id="team-hp-sub-preview" class="hp-sub-preview"></div>
+          <p class="hint-text">※ HP強化1個あたりの換算値（HP強化の効果×ステータス倍率÷チームHP強化1個の価値）が計上下限に満たないスロットは計上しません。<br>※ 全スロットの換算値を合算して判定します。共鳴はベースとアシストの共鳴条件を満たす場合、自力は消滅アシストを装備した場合のみ倍率に含めます。</p>
         </div>
       </div>
       <div class="section-card">
@@ -633,7 +662,7 @@
   </div>
 
   <footer style="text-align:right;padding:8px 16px;font-size:0.7rem;color:#666;opacity:0.6;">
-    v1.1.6 / 最終修正: 2026-11-17<br>
+    v1.1.7 / 最終修正: 2026-12-25<br>
     <span id="db-update-date"></span>
   </footer>
 
@@ -657,7 +686,7 @@
   <script src="https://cdn.jsdelivr.net/npm/jsqr@1.4.0/dist/jsQR.min.js"></script>
   <!-- QR code generation library -->
   <script src="https://cdn.jsdelivr.net/npm/qrcodejs@1.0.0/qrcode.min.js"></script>
-  <script src="app.js"></script>
+  <script src="app.js?v=20261225"></script>
 </body>
 
 </html>

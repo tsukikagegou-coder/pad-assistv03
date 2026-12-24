@@ -616,6 +616,28 @@ body::before {
   opacity: 1;
 }
 
+/* 廃止覚醒（統合済み）：表示はするが選択不可 */
+.icon-btn.deprecated-awaken-btn {
+  cursor: not-allowed;
+  box-shadow: none;
+  transform: none;
+}
+
+.icon-btn.deprecated-awaken-btn img {
+  opacity: 0.3;
+  filter: grayscale(100%);
+}
+
+.icon-btn.deprecated-awaken-btn:hover {
+  border-color: transparent;
+  background: var(--bg-input);
+}
+
+.icon-btn.deprecated-awaken-btn:active {
+  box-shadow: none;
+  transform: none;
+}
+
 /* --- Toggle Switch --- */
 .toggle-row {
   display: flex;
@@ -4483,4 +4505,66 @@ details[open]>summary::before {
   white-space: nowrap;
   vertical-align: middle;
   cursor: help;
+}
+
+/* ==================== チームHP代用モード（V1.1.7） ==================== */
+.num-input.num-input-wide {
+  width: 110px;
+}
+
+.hp-sub-preview {
+  margin-top: 6px;
+  font-size: 0.78rem;
+  color: var(--text-secondary);
+}
+
+.hp-sub-preview-row {
+  padding: 4px 0;
+  border-bottom: 1px dashed var(--border-color);
+  line-height: 1.5;
+}
+
+.hp-sub-ok {
+  color: #6ee7b7;
+  font-weight: 600;
+}
+
+.hp-sub-ng {
+  color: var(--text-muted);
+}
+
+.hp-sub-badge {
+  display: inline-block;
+  padding: 2px 8px;
+  font-size: 0.72rem;
+  font-weight: 700;
+  color: #fda4af;
+  background: rgba(244, 63, 94, 0.15);
+  border: 1px solid rgba(244, 63, 94, 0.5);
+  border-radius: 999px;
+  white-space: nowrap;
+}
+
+.hp-sub-note {
+  display: inline-block;
+  margin-left: 3px;
+  font-size: 0.65rem;
+  font-weight: 600;
+  color: #fda4af;
+  white-space: nowrap;
+}
+
+.hp-sub-breakdown {
+  margin: 2px 0 6px 22px;
+  font-size: 0.7rem;
+  color: var(--text-secondary);
+  line-height: 1.5;
+}
+
+.hp-sub-breakdown-row .hp-sub-parts {
+  color: var(--text-muted);
+}
+
+.hp-sub-breakdown-row.hp-sub-unit {
+  color: var(--text-muted);
 }

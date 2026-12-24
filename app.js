@@ -1,5 +1,5 @@
 /* ====================================================================
-   パズドラ アシスト検討応援ツール V1.1.6 - app.js
+   パズドラ アシスト検討応援ツール V1.1.7 - app.js
    ==================================================================== */
 
 // ==================== グローバルデータ ====================
@@ -63,6 +63,152 @@ function isHasteRequirementMet(haste, maxDelay) {
   return getEffectiveHaste(haste, maxDelay) >= requiredHaste;
 }
 
+// ==================== チームHP代用モード（V1.1.7） ====================
+// ステータス倍率の高いベースに付けた「HP強化」を、チームHP強化の代わりとして計上する
+const TEAM_HP_AWAKEN_ID = 46;   // チームHP強化
+const HP_UP_AWAKEN_ID = 1;      // HP強化
+const HP_DOWN_AWAKEN_ID = 65;   // HP弱化（HP強化と相殺）
+const RESONANCE_AWAKEN_ID = 138; // アシスト共鳴（ベースとアシストの組み合わせ条件付き）
+const SELF_POWER_AWAKEN_ID = 139; // 自力（消滅アシスト装備時のみ有効）
+// 無条件で掛かるステータス倍率覚醒（倍率値は覚醒スキル倍率表.csv の値を優先、無ければ既定値）
+const STAT_MULT_AWAKEN_DEFAULTS = {
+  127: 1.5, // 全パラメータ強化
+  142: 1.8, // 全パラメータ強化＋
+  145: 1.5, // 希望のソウル
+  146: 1.5, // 勇気のソウル
+  147: 1.5, // 幸運のソウル
+  130: 1.5, // 熟成（ダンジョン階層で可変。CSV値を使用）
+};
+const CONDITIONAL_STAT_MULT_DEFAULTS = { 138: 3, 139: 3 };
+
+let teamHpSubEnabled = false;  // 代用を認めるトグル
+let teamHpRate = 300000;       // 現在のチーム合計HPレート
+let hpUpValue = 3000;          // HP強化1個の効果
+let hpSubMinRatio = 0.3;       // 計上下限（HP強化1個あたりチームHP何個分以上なら計上するか）
+let teamHpEquivCache = new Map(); // `${slotIdx}:${monsterNo}` → 換算情報
+
+/** 浮動小数の比較誤差吸収用 */
+const HP_SUB_EPS = 1e-9;
+
+/** チームHP強化1個の価値（HP量） */
+function getTeamHpUnitValue() {
+  return teamHpRate * 0.05;
+}
+
+/** 代用モードが実際に有効か（トグルON かつ チームHP強化が必要覚醒に指定され、入力値が正） */
+function isTeamHpSubActive() {
+  return teamHpSubEnabled
+    && (partyRequiredAwakens[TEAM_HP_AWAKEN_ID] || 0) > 0
+    && teamHpRate > 0 && hpUpValue > 0;
+}
+
+/** ステータス倍率覚醒の倍率値を取得（CSV優先） */
+function getStatMultValue(id) {
+  const def = STAT_MULT_AWAKEN_DEFAULTS[id] || CONDITIONAL_STAT_MULT_DEFAULTS[id];
+  if (!def) return 1;
+  const csv = awakenMultipliers[id];
+  return (csv && csv > 0) ? csv : def;
+}
+
+/**
+ * ベース×アシストの組み合わせでのステータス倍率を算出
+ * - ベース: 変身後の覚醒 + 超覚醒 + シンクロ覚醒
+ * - アシスト: 付与/継承される覚醒（全パラ・ソウル等）も倍率に含める
+ * - 共鳴: hasResonance(ベース, アシスト) を満たす場合のみ
+ * - 自力: 消滅アシストを装備した場合のみ
+ * @returns {{mult:number, parts:string[]}} 倍率と内訳ラベル
+ */
+function getSlotStatMultiplier(slotIdx, assist) {
+  let mult = 1;
+  const parts = [];
+  const base = baseMonsters[slotIdx];
+  const isAny = assist && String(assist.no).startsWith('any-');
+  const apply = (id, from) => {
+    const v = getStatMultValue(id);
+    if (v > 1) { mult *= v; parts.push(`${awakenName(id)}${from}×${v}`); }
+  };
+  if (base) {
+    for (const id of getBaseAwakensWithExtra(slotIdx)) {
+      if (id === RESONANCE_AWAKEN_ID) {
+        if (assist && hasResonance(base, assist)) apply(id, '');
+      } else if (id === SELF_POWER_AWAKEN_ID) {
+        if (assist && !isAny && isVanishingAssist(assist)) apply(id, '');
+      } else if (STAT_MULT_AWAKEN_DEFAULTS[id]) {
+        apply(id, '');
+      }
+    }
+  }
+  // アシスト側の倍率覚醒（ベースに継承される）
+  if (assist) {
+    for (const id of getEffectiveAwakensForSearch(assist)) {
+      if (STAT_MULT_AWAKEN_DEFAULTS[id]) apply(id, '(アシスト)');
+    }
+  }
+  return { mult, parts };
+}
+
+/**
+ * スロット×アシストの「チームHP換算値」を取得（キャッシュあり）
+ * 換算値 = HP強化数 × HP強化値 × 倍率 ÷ チームHP1個の価値
+ * HP強化1個あたりの換算が計上下限未満の場合は 0
+ * @returns {{equiv:number, perAwaken:number, hpUpCount:number, mult:number, parts:string[]}}
+ */
+function getTeamHpEquivInfo(slotIdx, m) {
+  const empty = { equiv: 0, perAwaken: 0, hpUpCount: 0, mult: 1, parts: [] };
+  if (!m || !isTeamHpSubActive()) return empty;
+  const key = `${slotIdx}:${m.no}`;
+  const cached = teamHpEquivCache.get(key);
+  if (cached) return cached;
+
+  const aw = getEffectiveAwakensForSearch(m);
+  const hpUpCount = aw.filter(a => a === HP_UP_AWAKEN_ID).length - aw.filter(a => a === HP_DOWN_AWAKEN_ID).length;
+  let info = empty;
+  if (hpUpCount > 0) {
+    const { mult, parts } = getSlotStatMultiplier(slotIdx, m);
+    const perAwaken = hpUpValue * mult / getTeamHpUnitValue();
+    const counted = perAwaken + HP_SUB_EPS >= hpSubMinRatio;
+    info = { equiv: counted ? hpUpCount * perAwaken : 0, perAwaken, hpUpCount, mult, parts };
+  }
+  teamHpEquivCache.set(key, info);
+  return info;
+}
+
+/** スロット×アシストのチームHP換算値（数値のみ） */
+function getTeamHpEquiv(slotIdx, m) {
+  return getTeamHpEquivInfo(slotIdx, m).equiv;
+}
+
+/** 6体のピック（index=スロット）からチームHP換算値の合計を算出 */
+function getTeamHpSubTotal(picks) {
+  if (!picks || !isTeamHpSubActive()) return 0;
+  let total = 0;
+  for (let i = 0; i < 6; i++) total += getTeamHpEquiv(i, picks[i]);
+  return total;
+}
+
+/**
+ * 要求覚醒の保有数（代用モード時はチームHP強化にHP換算分を加算）
+ * @param {number} aid - 要求覚醒ID
+ * @param {Object|Array} counts - アシスト覚醒カウント
+ * @param {number} hpSub - チームHP換算値の合計
+ */
+function getRequiredHave(aid, counts, hpSub = 0) {
+  const base = getVirtualCount(aid, counts);
+  if (aid === TEAM_HP_AWAKEN_ID && hpSub > 0 && isTeamHpSubActive()) return base + hpSub;
+  return base;
+}
+
+/** 充足判定（浮動小数誤差を吸収） */
+function isHaveEnough(have, target) {
+  return have + HP_SUB_EPS >= target;
+}
+
+/** 表示用の数値整形（小数1桁、整数ならそのまま） */
+function formatHpSubNum(v) {
+  const r = Math.round(v * 10) / 10;
+  return Number.isInteger(r) ? String(r) : r.toFixed(1);
+}
+
 // 除外リスト
 let excludedMonsterNos = new Set();
 
@@ -104,6 +250,7 @@ let pdcQrRawData = null; // QR読み込み時の元文字列全体
 // 不一致分のみを定義（一致するIDはそのまま使用）
 // ※105以降は monster_data / PDC ともに連番で一致するため定義不要
 //   （V1.1.5 新覚醒 143〜153：加速/15強/希望・勇気・幸運のソウル/アシスト無効耐性/縦消し攻撃 も同一IDで変換）
+//   （Ver.23.7 新覚醒 154〜160：手裏剣/額当て/消せないドロップ耐性・各色 も同一IDとして扱う）
 const LOCAL_TO_PDC_AWAKEN_MAP = {
   35: 38,   // バランスキラー
   36: 35,   // 攻撃キラー
@@ -139,6 +286,8 @@ function pdcToLocalAwakenId(pdcId) {
 // ==================== 火力覚醒ペアリング ====================
 // ベース覚醒 → ＋覚醒 のマッピング
 // STEP2ではベースのみ表示し、選択時に＋版も自動選択
+// ※列強化x3(116-120)・コンボ強化＋(121-125)・バインド回復＋(115)は廃止済みだが、
+//   旧データ（monster_data.json未更新時）との互換のためペアは残している
 const DPS_AWAKEN_PAIRS = {
   27: 96,    // 2way → 2way+
   43: 107,   // 7強 → 7強+
@@ -159,7 +308,7 @@ const DPS_AWAKEN_PAIRS = {
   81: 114,   // 5色 → 5色+
   60: 108,   // L字 → L字+
   48: 109,   // 無効貫通 → 無効貫通+
-  20: 115,   // バインド回復 → バインド回復+
+  20: 115,   // バインド回復 → バインド回復+（115は Ver.23.7 で廃止）
 };
 
 // STEP2で表示するベース火力覚醒ID（＋版は自動で含まれる）
@@ -175,6 +324,8 @@ const DPS_BASE_IDS = [
   106,                 // 浮遊
   133, 134, 135,       // 同時攻撃
   141,                 // 達人多色
+  20,                  // バインド回復（Ver.23.7 で攻撃4倍に調整）
+  154,                 // 手裏剣（Ver.23.7 新覚醒）
   45, 50,              // 追加攻撃, 超追加攻撃
   59,                  // 回復L字
   71, 72,              // ドロップ加護
@@ -193,12 +344,18 @@ const DPS_BASE_IDS = [
 
 // 表示除外する覚醒ID
 const HIDDEN_AWAKEN_IDS = new Set([0, 49]);
+// 統合により廃止された覚醒ID（表示はするが選択不可＝グレーアウト）
+//   98: 自動回復＋ → 自動回復 / 115: バインド回復＋ → バインド回復（Ver.23.7）
+//   116-120: 列強化x3 → 列強化（Ver.23.6） / 121-125: コンボ強化＋ → コンボ強化（Ver.23.7）
+const DEPRECATED_AWAKEN_IDS = new Set([98, 115, 116, 117, 118, 119, 120, 121, 122, 123, 124, 125]);
+function isDeprecatedAwaken(id) { return DEPRECATED_AWAKEN_IDS.has(id); }
 const DASH_NAMES = new Set(['-', 'null', '']);
 // STEP3覚醒グリッドから除外するID（SB系は下部の数値入力で管理）
 const PARTY_HIDDEN_AWAKEN_IDS = new Set([21, 56, 105]);
 
 // ==================== 覚醒上位互換マッピング ====================
 // 下位覚醒ID → { upId: 上位覚醒ID, ratio: 上位1個=下位N個 }
+// ※廃止済みの上位覚醒（98/115/116-125）は旧データ互換のため残している
 const UPGRADE_AWAKEN_MAP = {
   27: { upId: 96, ratio: 2 },    // 2体攻撃 → 2体攻撃+
   43: { upId: 107, ratio: 2 },   // 7強 → 7強+
@@ -529,11 +686,13 @@ function createBurstEffect(parent) {
 
 async function loadCSVMappings() {
   try {
+    // CSV更新が即反映されるようブラウザキャッシュを使わず取得
+    const noCache = { cache: 'no-cache' };
     const [awakRes, attrRes, typeRes, multRes] = await Promise.all([
-      fetch('./awakens/awakens_name.csv'),
-      fetch('./attributes/attributes_name.csv'),
-      fetch('./type/type_name.csv'),
-      fetch('./awakens/覚醒スキル倍率表.csv'),
+      fetch('./awakens/awakens_name.csv', noCache),
+      fetch('./attributes/attributes_name.csv', noCache),
+      fetch('./type/type_name.csv', noCache),
+      fetch('./awakens/覚醒スキル倍率表.csv', noCache),
     ]);
     const awakText = await awakRes.text();
     awakText.trim().split('\n').forEach(line => {
@@ -1015,6 +1174,7 @@ function goToStep(step) {
     updateStep3PreAssistNote();
     updateStep3BaseConfirmation();
     updateStep3PreAssistConfirmation();
+    updateTeamHpSubUI();
   }
 
   window.scrollTo({ top: 0, behavior: 'smooth' });
@@ -1461,8 +1621,10 @@ function initCondSlots() {
     ).join('');
 
     // 全覚醒を表示
-    const awakenIcons = allAwakenIds.map(id =>
-      `<div class="icon-btn" data-type="reqawaken" data-id="${id}" data-slot="${i}" title="${awakenName(id)}"><img src="${awakenIcon(id)}"></div>`
+    // 廃止覚醒はグレーアウト表示（選択不可）
+    const awakenIcons = allAwakenIds.map(id => isDeprecatedAwaken(id)
+      ? `<div class="icon-btn deprecated-awaken-btn" data-type="reqawaken" data-id="${id}" data-slot="${i}" data-deprecated="1" title="${awakenName(id)}（廃止）"><img src="${awakenIcon(id)}"></div>`
+      : `<div class="icon-btn" data-type="reqawaken" data-id="${id}" data-slot="${i}" title="${awakenName(id)}"><img src="${awakenIcon(id)}"></div>`
     ).join('');
 
     div.innerHTML = `
@@ -1600,6 +1762,7 @@ function initCondSlots() {
     const btn = e.target.closest('.icon-btn[data-type="reqawaken"]');
     if (!btn) return;
     const id = parseInt(btn.dataset.id);
+    if (isDeprecatedAwaken(id)) return; // 廃止覚醒は選択不可
     const slot = parseInt(btn.dataset.slot);
     slotConditions[slot].requiredAwakens.push(id);
     updateCondSelectedDisplay(slot);
@@ -2318,6 +2481,16 @@ function initPartyAwakensGrid() {
     btn.dataset.id = id;
     btn.innerHTML = `<img src="${awakenIcon(id)}">`;
 
+    // 廃止覚醒はグレーアウト表示（選択不可）
+    if (isDeprecatedAwaken(id)) {
+      btn.classList.add('deprecated-awaken-btn');
+      btn.dataset.deprecated = '1';
+      btn.title = `${awakenName(id)}（廃止）`;
+      btn.addEventListener('contextmenu', (e) => e.preventDefault());
+      grid.appendChild(btn);
+      return;
+    }
+
     btn.addEventListener('click', () => {
       partyRequiredAwakens[id] = (partyRequiredAwakens[id] || 0) + 1;
       updatePartyBadge(btn, id);
@@ -2347,6 +2520,82 @@ function initPartyAwakensGrid() {
     e.target.value = requiredHaste;
     updateHasteCondUI();
   });
+  // チームHP代用モード
+  document.getElementById('team-hp-sub-enabled').addEventListener('change', (e) => {
+    teamHpSubEnabled = e.target.checked;
+    updateTeamHpSubUI();
+  });
+  const bindHpSubNum = (elId, setter, fallback, isInt) => {
+    const el = document.getElementById(elId);
+    if (!el) return;
+    el.addEventListener('change', (e) => {
+      let v = isInt ? parseInt(e.target.value) : parseFloat(e.target.value);
+      if (isNaN(v) || v < 0 || (isInt && v <= 0)) v = fallback;
+      setter(v);
+      e.target.value = v;
+      updateTeamHpSubUI();
+    });
+  };
+  bindHpSubNum('team-hp-rate', v => { teamHpRate = v; }, 300000, true);
+  bindHpSubNum('hp-up-value', v => { hpUpValue = v; }, 3000, true);
+  bindHpSubNum('hp-sub-min-ratio', v => { hpSubMinRatio = v; }, 0.3, false);
+  updateTeamHpSubUI();
+}
+
+// チームHP代用モードUIの表示切替・ベースごとのプレビュー表示
+function updateTeamHpSubUI() {
+  teamHpEquivCache = new Map(); // 設定変更時は換算キャッシュを破棄
+  const sec = document.getElementById('team-hp-sub-section');
+  if (sec) sec.style.display = teamHpSubEnabled ? 'block' : 'none';
+  const info = document.getElementById('team-hp-sub-info');
+  const preview = document.getElementById('team-hp-sub-preview');
+  if (!teamHpSubEnabled) return;
+
+  const unit = getTeamHpUnitValue();
+  const needMult = unit > 0 && hpUpValue > 0 ? (hpSubMinRatio * unit / hpUpValue) : 0;
+  if (info) {
+    let txt = `チームHP強化1個の価値：${teamHpRate.toLocaleString()} × 5% = <b>${Math.round(unit).toLocaleString()}</b><br>`;
+    txt += `計上対象：HP強化1個あたり${formatHpSubNum(hpSubMinRatio)}個分以上（＝ステータス倍率 ×${formatHpSubNum(needMult)} 以上のスロット）`;
+    if (!(partyRequiredAwakens[TEAM_HP_AWAKEN_ID] > 0)) {
+      txt += '<br><span style="color:var(--accent-red);">※ 必要覚醒に「チームHP強化」が指定されていないため、現在は無効です。</span>';
+    }
+    info.innerHTML = txt;
+  }
+  if (!preview) return;
+  // ベースごとの倍率プレビュー（アシスト未定のため、条件付き倍率は「条件成立時」の値も併記）
+  let html = '';
+  for (let s = 0; s < 6; s++) {
+    const base = baseMonsters[s];
+    if (!base) continue;
+    const aw = getBaseAwakensWithExtra(s);
+    let fixed = 1;
+    const parts = [];
+    let cond = 1;
+    const condParts = [];
+    for (const id of aw) {
+      if (id === RESONANCE_AWAKEN_ID || id === SELF_POWER_AWAKEN_ID) {
+        cond *= getStatMultValue(id);
+        condParts.push(`${awakenName(id)}×${getStatMultValue(id)}${id === RESONANCE_AWAKEN_ID ? '（共鳴条件を満たすアシストのみ）' : '（消滅アシストのみ）'}`);
+      } else if (STAT_MULT_AWAKEN_DEFAULTS[id]) {
+        fixed *= getStatMultValue(id);
+        parts.push(`${awakenName(id)}×${getStatMultValue(id)}`);
+      }
+    }
+    if (fixed <= 1 && cond <= 1) continue;
+    const per = v => unit > 0 ? hpUpValue * v / unit : 0;
+    const label = (v) => {
+      const p = per(v);
+      const ok = p + HP_SUB_EPS >= hpSubMinRatio;
+      return `<span class="${ok ? 'hp-sub-ok' : 'hp-sub-ng'}">HP強化1個=${formatHpSubNum(p)}個分${ok ? '' : '（下限未満）'}</span>`;
+    };
+    html += `<div class="hp-sub-preview-row"><b>${getRoleName(s)}（${base.name}）</b>：`;
+    html += `${parts.length ? parts.join('・') : '倍率なし'} → ${label(fixed)}`;
+    if (cond > 1) html += `<br>　条件成立時：${condParts.join('・')} → 倍率×${formatHpSubNum(fixed * cond)} ${label(fixed * cond)}`;
+    html += '</div>';
+  }
+  preview.innerHTML = html
+    ? `<div class="field-label" style="margin-top:6px">ベース別の換算目安（アシスト側の全パラ・ソウルは含まない）</div>${html}`
+    : '<div class="hint-text">ステータス倍率覚醒を持つベースが指定されていません（ベース未指定のスロットは倍率×1で計算します）。</div>';
 }
 
 // ヘイスト条件UIの表示切替・警告表示
@@ -2379,6 +2628,8 @@ function updatePartyBadge(btn, id) {
 }
 
 function updatePartyRequiredDisplay() {
+  // チームHP代用UIの有効/無効表示も追従させる
+  if (typeof updateTeamHpSubUI === 'function') { try { updateTeamHpSubUI(); } catch (e) { /* 無視 */ } }
   const display = document.getElementById('party-required-display');
   const entries = Object.entries(partyRequiredAwakens).filter(([, c]) => c > 0);
   if (entries.length === 0) {
@@ -2778,6 +3029,9 @@ async function optimize() {
   let currentBottleneck = null;
   const allSolutions = [];   // 全リトライを通じた累積された解（完全一致のみ）
   const seenUids = new Set(); // 重複排除用
+  // チームHP代用: 設定・ベース変更を反映するため換算キャッシュをリセット
+  teamHpEquivCache = new Map();
+  const hpSubActive = isTeamHpSubActive();
 
   while (retryCount <= MAX_RETRIES) {
     if (stopRequested) break;
@@ -2820,10 +3074,12 @@ async function optimize() {
     let pinnedSB = 0;
     let pinnedHaste = 0;
     let pinnedMaxDelay = 0;
+    let pinnedHpSub = 0; // 固定アシストのチームHP換算値
     const pinnedAwakens = {};
     for (const [slotIdx, monster] of Object.entries(pinnedAssists)) {
       pinnedSB += getMonsterSB(monster);
       const idx = parseInt(slotIdx);
+      pinnedHpSub += getTeamHpEquiv(idx, monster);
       if (slotConditions[idx].skillUsable) {
         pinnedSB += getHasteTurns(monster);
         if (delayAsSB) pinnedSB += getDelayTurns(monster);
@@ -2861,7 +3117,7 @@ async function optimize() {
         slotCandidates.push(raw);
       } else {
         // 通常モード: スコアリングで候補を絞り込み
-        raw.forEach(m => { m._score = scoreMonsterWithScarcity(m, i, awakenScarcity, pinnedAwakens, remainingSBNeeded, currentBottleneck, remainingHasteNeeded); });
+        raw.forEach(m => { m._score = scoreMonsterWithScarcity(m, i, awakenScarcity, pinnedAwakens, remainingSBNeeded, currentBottleneck, remainingHasteNeeded, pinnedHpSub); });
 
         const selectedMap = new Map();
 
@@ -2903,12 +3159,24 @@ async function optimize() {
         });
         hpSorted.slice(0, 5).forEach(m => selectedMap.set(m.no, m));
 
+        // チームHP代用枠: HP強化の換算値が高い候補を確保（計上下限を満たすもののみ）
+        if (hpSubActive && !pinnedAssists[i]) {
+          const target46 = partyRequiredAwakens[TEAM_HP_AWAKEN_ID] || 0;
+          const have46 = getRequiredHave(TEAM_HP_AWAKEN_ID, pinnedAwakens, pinnedHpSub);
+          if (!isHaveEnough(have46, target46)) {
+            raw.filter(m => getTeamHpEquiv(i, m) > 0)
+              .sort((a, b) => getTeamHpEquiv(i, b) - getTeamHpEquiv(i, a) || b._score - a._score)
+              .slice(0, 5)
+              .forEach(m => selectedMap.set(m.no, m));
+          }
+        }
+
         // 未充足の要求覚醒のみ専門家枠を確保
         for (const id of Object.keys(partyRequiredAwakens)) {
           const aid = parseInt(id);
-          const fulfilled = getVirtualCount(aid, pinnedAwakens); // 上位互換・ソウル加算込み
+          const fulfilled = getRequiredHave(aid, pinnedAwakens, pinnedHpSub); // 上位互換・ソウル加算・HP代用込み
           const target = partyRequiredAwakens[aid];
-          if (fulfilled >= target) continue; // 既に固定アシストで充足済み → スキップ
+          if (isHaveEnough(fulfilled, target)) continue; // 既に固定アシストで充足済み → スキップ
           const specialists = raw
             .filter(m => getVirtualCount(aid, getEffectiveAwakensForSearch(m)) > 0)
             .sort((a, b) => {
@@ -3006,9 +3274,11 @@ const CAPPED_AWAKEN_IDS = new Set([
  * @param {Object} fulfilledAwakens - 固定アシストが既に提供している覚醒カウント
  * @param {number} remainingSBNeeded - 固定スロットのSBを差し引いた残りの必要SB
  */
-function scoreMonsterWithScarcity(monster, slotIdx, scarcityMap, fulfilledAwakens, remainingSBNeeded, bottleneck = null, remainingHasteNeeded = 0) {
+function scoreMonsterWithScarcity(monster, slotIdx, scarcityMap, fulfilledAwakens, remainingSBNeeded, bottleneck = null, remainingHasteNeeded = 0, fulfilledHpSub = 0) {
   let score = 0;
   const active = getEffectiveAwakensForSearch(monster);
+  // チームHP代用: この候補のHP換算値（代用モードOFF時は0）
+  const hpEquiv = getTeamHpEquiv(slotIdx, monster);
 
   // ボトルネック特化ボーナス加点
   if (bottleneck) {
@@ -3021,7 +3291,7 @@ function scoreMonsterWithScarcity(monster, slotIdx, scarcityMap, fulfilledAwaken
       if (h > 0) score += h * 5000;
     } else {
       const aid = parseInt(bottleneck);
-      if (getVirtualCount(aid, active) > 0) {
+      if (getRequiredHave(aid, active, hpEquiv) > 0) {
         score += 10000; // 該当の不足覚醒を持つ候補を最優先
       }
     }
@@ -3032,8 +3302,11 @@ function scoreMonsterWithScarcity(monster, slotIdx, scarcityMap, fulfilledAwaken
   // パーティ必要覚醒の充足（固定アシストで既に満たした分を差し引いて判定）
   for (const [id, target] of Object.entries(partyRequiredAwakens)) {
     const aid = parseInt(id);
-    const countInMonster = getVirtualCount(aid, active);
-    const have = getVirtualCount(aid, fulfilledAwakens); // 上位互換・ソウル加算込み
+    // チームHPはHP強化の代用分を加算（本物のチームHPを優先するため代用分は0.9倍で評価）
+    const countInMonster = aid === TEAM_HP_AWAKEN_ID
+      ? getVirtualCount(aid, active) + hpEquiv * 0.9
+      : getVirtualCount(aid, active);
+    const have = getRequiredHave(aid, fulfilledAwakens, fulfilledHpSub); // 上位互換・ソウル加算・HP代用込み
     const needed = Math.max(0, target - have);
 
     // 不足している覚醒にのみ高得点
@@ -3105,19 +3378,22 @@ async function runDFS(slotCandidates, searchOrder, initialAwakens, initialSB, to
   const bestSolutions = []; 
 
   // 枝刈り用の残り「探索ステップ」での最大提供可能量
-  const maxRemains = Array.from({ length: 7 }, () => ({ awakens: {}, sb: 0, haste: 0 }));
+  const maxRemains = Array.from({ length: 7 }, () => ({ awakens: {}, sb: 0, haste: 0, hpSub: 0 }));
   for (let d = 5; d >= 0; d--) {
     const slotIdx = searchOrder[d];
     const prev = maxRemains[d + 1];
-    const current = { awakens: { ...prev.awakens }, sb: prev.sb, haste: prev.haste };
+    const current = { awakens: { ...prev.awakens }, sb: prev.sb, haste: prev.haste, hpSub: prev.hpSub };
     let maxSlotSB = 0;
     let maxSlotHaste = 0; // ヘイスト条件枝刈り用（遅延加算ONなら遅延も含めた上限）
+    let maxSlotHpSub = 0; // チームHP代用の枝刈り用（スロット内のHP換算最大値）
     const slotAwakensMax = {};
     slotCandidates[slotIdx].forEach(m => {
       const sb = getMonsterSB(m) + (slotConditions[slotIdx].skillUsable ? getHasteTurns(m) + (delayAsSB ? getDelayTurns(m) : 0) : 0);
       if (sb > maxSlotSB) maxSlotSB = sb;
       const h = slotConditions[slotIdx].skillUsable ? getHasteTurns(m) + (delayAsSB ? getDelayTurns(m) : 0) : 0;
       if (h > maxSlotHaste) maxSlotHaste = h;
+      const hs = getTeamHpEquiv(slotIdx, m);
+      if (hs > maxSlotHpSub) maxSlotHpSub = hs;
       const act = getEffectiveAwakensForSearch(m);
       const counts = {};
       act.forEach(a => counts[a] = (counts[a] || 0) + 1);
@@ -3127,6 +3403,7 @@ async function runDFS(slotCandidates, searchOrder, initialAwakens, initialSB, to
     });
     current.sb += maxSlotSB;
     current.haste += maxSlotHaste;
+    current.hpSub += maxSlotHpSub;
     for (const [aid, c] of Object.entries(slotAwakensMax)) {
       current.awakens[aid] = (current.awakens[aid] || 0) + c;
     }
@@ -3150,7 +3427,7 @@ async function runDFS(slotCandidates, searchOrder, initialAwakens, initialSB, to
   }
 
   // 非同期 solve
-  async function solve(depth, currentPicks, currentAwakens, currentAssistAwakens, currentSB, currentMaxDelay, currentScore, currentHaste = 0) {
+  async function solve(depth, currentPicks, currentAwakens, currentAssistAwakens, currentSB, currentMaxDelay, currentScore, currentHaste = 0, currentHpSub = 0) {
     if (stopRequested) return;
 
     if (depth === 6) {
@@ -3169,7 +3446,7 @@ async function runDFS(slotCandidates, searchOrder, initialAwakens, initialSB, to
         await new Promise(r => setTimeout(r, 0));
       }
 
-      if (!checkRequirementsMet(currentAssistAwakens, currentSB + (delayAsSB ? currentMaxDelay : 0))) return;
+      if (!checkRequirementsMet(currentAssistAwakens, currentSB + (delayAsSB ? currentMaxDelay : 0), currentHpSub)) return;
       // ヘイスト必要数条件（OFF時は常に通過）
       if (!isHasteRequirementMet(currentHaste, currentMaxDelay)) return;
 
@@ -3180,7 +3457,8 @@ async function runDFS(slotCandidates, searchOrder, initialAwakens, initialSB, to
         score: currentScore,
         sbTotal: currentSB,
         maxDelay: currentMaxDelay,
-        hasteTotal: currentHaste
+        hasteTotal: currentHaste,
+        hpSubTotal: currentHpSub // チームHP代用の換算合計（代用モードOFF時は0）
       };
       currentPicks.forEach(p => {
         solution.picks[p.slotIdx] = p.monster;
@@ -3211,7 +3489,7 @@ async function runDFS(slotCandidates, searchOrder, initialAwakens, initialSB, to
     }
 
     // 枝刈り
-    if (!canPotentiallyMeetRequirements(depth, currentAwakens, currentSB, maxRemains, bottleneckTracker, currentHaste, currentMaxDelay)) return;
+    if (!canPotentiallyMeetRequirements(depth, currentAwakens, currentSB, maxRemains, bottleneckTracker, currentHaste, currentMaxDelay, currentHpSub)) return;
 
     const slotIdx = searchOrder[depth];
     // 同種採用の制御
@@ -3285,6 +3563,16 @@ async function runDFS(slotCandidates, searchOrder, initialAwakens, initialSB, to
       }
 
       monsterScore += (awakenCounts[46] || 0) * 20;
+
+      // チームHP代用: HP強化の換算分を累積し、不足を埋める分だけ加点（本物のチームHP=2000より控えめ）
+      const hpSubAdd = getTeamHpEquiv(slotIdx, m);
+      const nextHpSub = currentHpSub + hpSubAdd;
+      if (hpSubAdd > 0) {
+        const target46 = partyRequiredAwakens[TEAM_HP_AWAKEN_ID] || 0;
+        const remain46 = target46 - getRequiredHave(TEAM_HP_AWAKEN_ID, nextAssistAwakens, currentHpSub);
+        if (remain46 > 0) monsterScore += Math.min(hpSubAdd, remain46) * 1800;
+      }
+
       monsterScore += getMonsterSB(m) * 50;
       let nextSB = currentSB + getMonsterSB(m);
       let nextMaxDelay = currentMaxDelay;
@@ -3322,7 +3610,7 @@ async function runDFS(slotCandidates, searchOrder, initialAwakens, initialSB, to
         }
       }
 
-      await solve(depth + 1, [...currentPicks, { slotIdx, monster: m }], nextAwakens, nextAssistAwakens, nextSB, nextMaxDelay, currentScore + monsterScore, nextHaste);
+      await solve(depth + 1, [...currentPicks, { slotIdx, monster: m }], nextAwakens, nextAssistAwakens, nextSB, nextMaxDelay, currentScore + monsterScore, nextHaste, nextHpSub);
     }
   }
 
@@ -3346,26 +3634,26 @@ function getAwakenCap(id) {
   return 99;
 }
 
-function checkRequirementsMet(awakens, sb) {
+function checkRequirementsMet(awakens, sb, hpSub = 0) {
   for (const [id, target] of Object.entries(partyRequiredAwakens)) {
     const aid = parseInt(id);
-    // 上位互換マッチング対応: getVirtualCountで仮想カウント
-    const have = getVirtualCount(aid, awakens);
-    if (have < target) return false;
+    // 上位互換マッチング対応: getVirtualCountで仮想カウント（チームHPは代用分を加算）
+    const have = getRequiredHave(aid, awakens, hpSub);
+    if (!isHaveEnough(have, target)) return false;
   }
   if (requiredSB > 0 && sb < requiredSB) return false;
   return true;
 }
 
-function canPotentiallyMeetRequirements(slot, currentAwakens, currentSB, maxRemains, bottleneckTracker = null, currentHaste = 0, currentMaxDelay = 0) {
+function canPotentiallyMeetRequirements(slot, currentAwakens, currentSB, maxRemains, bottleneckTracker = null, currentHaste = 0, currentMaxDelay = 0, currentHpSub = 0) {
   const remain = maxRemains[slot];
   for (const [id, target] of Object.entries(partyRequiredAwakens)) {
     const aid = parseInt(id);
-    // 上位互換マッチング対応
-    const currentHave = getVirtualCount(aid, currentAwakens);
-    const potentialMax = getVirtualCount(aid, remain.awakens);
+    // 上位互換マッチング対応（チームHPは代用分の現在値＋残りスロット上限を加算）
+    const currentHave = getRequiredHave(aid, currentAwakens, currentHpSub);
+    const potentialMax = getRequiredHave(aid, remain.awakens, remain.hpSub || 0);
 
-    if (currentHave + potentialMax < target) {
+    if (!isHaveEnough(currentHave + potentialMax, target)) {
       if (bottleneckTracker) bottleneckTracker.awakens[aid] = (bottleneckTracker.awakens[aid] || 0) + 1;
       return false;
     }
@@ -3549,12 +3837,20 @@ function evaluateState(state) {
 
 // ==================== 結果表示 ====================
 
+// 結果（state）のチームHP代用換算合計を取得（現在の設定で再計算。picksが不完全ならDFS値）
+function getStateHpSub(state) {
+  if (!isTeamHpSubActive()) return 0;
+  if (state.picks && state.picks.length === 6 && state.picks.every(Boolean)) return getTeamHpSubTotal(state.picks);
+  return state.hpSubTotal || 0;
+}
+
 // DFS中のisFullyMet（calcSBBreakdownを使わず、DFS計算値で判定）
 // アシストのみの覚醒カウントで充足を判定（上位互換対応）
 function isFullyMetDirect(state) {
   const counts = state.assistAwakenCounts || state.awakenCounts;
+  const hpSub = getStateHpSub(state);
   for (const [id, cnt] of Object.entries(partyRequiredAwakens)) {
-    if (getVirtualCount(parseInt(id), counts) < cnt) return false;
+    if (!isHaveEnough(getRequiredHave(parseInt(id), counts, hpSub), cnt)) return false;
   }
   const effectiveSB = state.sbTotal + (delayAsSB ? (state.maxDelay || 0) : 0);
   if (requiredSB > 0 && effectiveSB < requiredSB) return false;
@@ -3573,6 +3869,15 @@ function buildResultCard(result, idx, isRealtime) {
 
   const allBaseFilled = baseMonsters.every(b => b !== null);
   const sig = JSON.stringify(result.picks.map(p => p.no));
+  // チームHP代用バッジ: 本物のチームHPだけでは不足し、HP強化の代用で補っている場合
+  let hpSubBadge = '';
+  if (isTeamHpSubActive()) {
+    const hs = getStateHpSub(result);
+    const real46 = getVirtualCount(TEAM_HP_AWAKEN_ID, result.assistAwakenCounts || result.awakenCounts);
+    if (hs > 0 && real46 < (partyRequiredAwakens[TEAM_HP_AWAKEN_ID] || 0)) {
+      hpSubBadge = `<span class="hp-sub-badge" title="HP強化でチームHP強化を代用しています">❤️ HP代用 +${formatHpSubNum(hs)}</span>`;
+    }
+  }
   let html = `
     <div class="result-header">
       <div style="display:flex; align-items:center; gap:8px; flex-wrap:wrap;">
@@ -3585,6 +3890,7 @@ function buildResultCard(result, idx, isRealtime) {
           <svg class="icon-svg" viewBox="0 0 24 24"><path d="M3 11h2v2H3zm0-4h2v2H3zm4 4h2v2H7zM7 3h2v2H7zm0 4h2v2H7zM3 3h2v2H3zm14 8h2v2h-2zm0-4h2v2h-2zm-4 4h2v2h-2zm0-8h2v2h-2zm4 0h2v2h-2zm-4 4h2v2h-2zm4 8h2v2h-2zm-4 0h2v2h-2zm-4 0h2v2H7zm0 4h2v2H7zm4 0h2v2h-2zm4 0h2v2h-2zm4-4h2v2h-2zm0 4h2v2h-2zm-8-8h2v2h-2zM3 15h2v2H3zm0 4h2v2H3z"></path></svg>
           <span class="btn-text">QRコード</span>
         </button>` : ''}
+        ${hpSubBadge}
       </div>
       <span class="result-score ${met ? 'ok' : ''}">${met ? '✅ 条件充足' : '⚠️ 部分充足'}</span>
     </div>
@@ -3714,20 +4020,44 @@ function buildResultCard(result, idx, isRealtime) {
   // 覚醒充足表 + 不足覚醒の再計算ボタン
   if (Object.keys(partyRequiredAwakens).length > 0) {
     html += '<div class="summary-box" style="margin-top:8px"><div class="field-label">覚醒充足状況</div>';
+    const resultHpSub = getStateHpSub(result);
     for (const [id, cnt] of Object.entries(partyRequiredAwakens)) {
       const assistCounts = result.assistAwakenCounts || result.awakenCounts;
-      const have = getVirtualCount(parseInt(id), assistCounts);
-      const ok = have >= cnt;
-      const soulNote = hasSoulContribution(parseInt(id), assistCounts) ? soulNoteHtml() : '';
+      const aid = parseInt(id);
+      const realHave = getVirtualCount(aid, assistCounts);
+      const have = getRequiredHave(aid, assistCounts, resultHpSub);
+      const ok = isHaveEnough(have, cnt);
+      const soulNote = hasSoulContribution(aid, assistCounts) ? soulNoteHtml() : '';
+      // チームHP代用分の注記
+      const isHpRow = aid === TEAM_HP_AWAKEN_ID && resultHpSub > 0;
+      const hpSubNote = isHpRow
+        ? `<span class="hp-sub-note" title="HP強化によるチームHP代用分">（HP強化代用 +${formatHpSubNum(resultHpSub)}個分）</span>`
+        : '';
+      const haveText = isHpRow ? `${realHave}+${formatHpSubNum(resultHpSub)}` : `${have}`;
+      const neededCount = Math.ceil(cnt - have - HP_SUB_EPS);
       html += `<div class="summary-row">
-        <span class="summary-label" style="display:flex;align-items:center;gap:4px">
-          <img src="${awakenIcon(id)}" style="width:18px;height:18px"> ${awakenName(id)}${soulNote}
+        <span class="summary-label" style="display:flex;align-items:center;gap:4px;flex-wrap:wrap">
+          <img src="${awakenIcon(id)}" style="width:18px;height:18px"> ${awakenName(id)}${soulNote}${hpSubNote}
         </span>
         <span class="summary-value-group">
-          <span class="summary-value ${ok ? 'ok' : 'ng'}">${have}/${cnt} ${ok ? '✅' : '❌'}</span>
-          ${!ok ? `<button class="btn-recalc-awaken" data-awaken-id="${id}" data-needed="${cnt - have}">＋必須にして再計算</button>` : ''}
+          <span class="summary-value ${ok ? 'ok' : 'ng'}">${haveText}/${cnt} ${ok ? '✅' : '❌'}</span>
+          ${!ok ? `<button class="btn-recalc-awaken" data-awaken-id="${id}" data-needed="${neededCount}">＋必須にして再計算</button>` : ''}
         </span>
       </div>`;
+      // 代用の内訳（スロット別）
+      if (isHpRow) {
+        const unit = getTeamHpUnitValue();
+        html += '<div class="hp-sub-breakdown">';
+        for (let s = 0; s < 6; s++) {
+          const info = getTeamHpEquivInfo(s, result.picks[s]);
+          if (info.equiv <= 0) continue;
+          html += `<div class="hp-sub-breakdown-row">${getRoleName(s)}: HP強化×${info.hpUpCount} × ${hpUpValue.toLocaleString()} × 倍率${formatHpSubNum(info.mult)}
+            = ${Math.round(info.hpUpCount * hpUpValue * info.mult).toLocaleString()} → <b>${formatHpSubNum(info.equiv)}個分</b>
+            <span class="hp-sub-parts">(${info.parts.join(' / ')})</span></div>`;
+        }
+        html += `<div class="hp-sub-breakdown-row hp-sub-unit">※ チームHP強化1個 = ${Math.round(unit).toLocaleString()}（HPレート${teamHpRate.toLocaleString()}×5%）</div>`;
+        html += '</div>';
+      }
     }
     html += '</div>';
   }
@@ -4278,6 +4608,12 @@ function renderComparisonTable() {
       html += `<span class="ct-aw-chip"><img src="${awakenIcon(id)}" title="${awakenName(id)}">×${cnt}</span>`;
     });
     html += '</div></div>';
+  }
+
+  // チームHP代用モード設定
+  if (isTeamHpSubActive()) {
+    html += `<div class="ct-prereq-row" style="margin-top:8px;"><span class="ct-prereq-label">チームHP代用：</span>
+      <div class="ct-prereq-awakens" style="font-size:0.8rem;">HPレート${teamHpRate.toLocaleString()}（1個=${Math.round(getTeamHpUnitValue()).toLocaleString()}）/ HP強化${hpUpValue.toLocaleString()} / 下限${formatHpSubNum(hpSubMinRatio)}個分</div></div>`;
   }
 
   // 必要SB
@@ -5134,10 +5470,11 @@ function clearAllPins() {
 }
 
 function isFullyMet(state) {
-  // アシストのみの覚醒カウントで充足を判定（上位互換対応）
+  // アシストのみの覚醒カウントで充足を判定（上位互換対応・チームHP代用対応）
   const counts = state.assistAwakenCounts || state.awakenCounts;
+  const hpSub = getStateHpSub(state);
   for (const [id, cnt] of Object.entries(partyRequiredAwakens)) {
-    if (getVirtualCount(parseInt(id), counts) < cnt) return false;
+    if (!isHaveEnough(getRequiredHave(parseInt(id), counts, hpSub), cnt)) return false;
   }
   if (requiredSB > 0) {
     const sb = calcSBBreakdown(state);
@@ -5288,11 +5625,12 @@ function checkOptimizeConstraints(newPicks, baseline) {
     }
   }
 
-  // 覚醒要件チェック（アシスト合計で維持 — 上位互換対応）
+  // 覚醒要件チェック（アシスト合計で維持 — 上位互換・チームHP代用対応）
+  const newHpSub = getTeamHpSubTotal(newPicks);
   for (const [id, target] of Object.entries(partyRequiredAwakens)) {
     const aid = parseInt(id);
-    const have = getVirtualCount(aid, newAwakenCounts);
-    if (have < target) return false;
+    const have = getRequiredHave(aid, newAwakenCounts, newHpSub);
+    if (!isHaveEnough(have, target)) return false;
   }
 
   // SB要件チェック
@@ -5363,6 +5701,7 @@ async function runOptimizeSearch(strategy) {
   if (!resultsEl) return;
 
   optimizeStopRequested = false;
+  teamHpEquivCache = new Map(); // チームHP代用: 換算キャッシュをリセット
   resultsEl.innerHTML = '';
   if (progressEl) progressEl.style.display = 'block';
   if (progressStatus) progressStatus.textContent = '最適化検索中...';
